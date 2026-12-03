@@ -1,0 +1,13 @@
+# build outputs & logs
+monitor/build/
+*.log
+*.count
+
+# vendor demo (unmodified upstream copy kept locally as port reference)
+demo/
+demo.zip
+
+# sdkconfig is generated from sdkconfig.defaults by IDF (IDF convention)
+monitor/sdkconfig
+fonts/node_modules/
+package-lock.json
