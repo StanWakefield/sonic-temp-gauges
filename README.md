@@ -1,5 +1,18 @@
 # Sonic 1.4T temp gauges — ESP32-S3 CAN dash
 
+> **⚠️ Disclaimer — use at your own risk.**
+> This is a personal hobby project, not a commercial or GM-approved product. It is provided
+> "as is", with no warranty of any kind. Interfacing with your vehicle's OBD-II port means
+> connecting your own hardware to a live CAN bus: wiring mistakes can short 12V into the wrong
+> pin, damage the vehicle's modules or the transceiver, blow fuses, or brick the ESP32. Active
+> OBD polling adds traffic to a bus shared with safety-relevant modules — extremely unlikely to
+> cause trouble, but nobody can promise it can't. Nothing here should be relied on for
+> engine-critical monitoring, and you shouldn't trust any gauge (including this one) over the
+> car's own warning lights. If you build and wire this, you do so entirely at your own risk,
+> and you are responsible for verifying every connection (especially ground and CAN H/L
+> polarity) before plugging in. Verify temps against a known-good scanner before driving with
+> it. Not affiliated with or endorsed by General Motors, Chevrolet, or Waveshare.
+
 Four-gauge climate-style dash for a 2015 Sonic 1.4T on a
 [Waveshare ESP32-S3-Touch-LCD-4.3B (BOX)](https://www.waveshare.com/wiki/ESP32-S3-Touch-LCD-4.3B)
 (800x480 RGB LCD, ESP-IDF 5.3 + LVGL 8.4, onboard CAN transceiver on **GPIO15/16**).
