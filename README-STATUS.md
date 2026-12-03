@@ -1,5 +1,14 @@
 # ESP32-S3 Sonic 4-gauge dash — status (2026-12-01)
 
+## CAN-wake deep sleep (added 2026-12-03, bench-verified)
+- After `CAN_IDLE_S` (default 120 s) with zero RX frames: backlight off (CH422G output latches),
+  TWAI uninstall (releases pads), `esp_sleep_enable_ext0_wakeup(CANRX pad, 0)`, deep sleep.
+  Transceiver RXD idles HIGH; first dominant bus bit pulls it low -> wake = cold boot (no resume logic).
+- Evidence: kernel log showed the USB-Serial-JTAG device DISCONNECT at idle+120 s (deep sleep
+  kills USB) and re-enumerate 5 min later (EXT0 fired). Bench wake came from FLOATING
+  unterminated CAN terminals drifting dominant — benign; a terminated in-car bus idles recessive.
+- GPIO16 is RTC-capable on the S3 (EXT0 legal). Wake cause logged at boot.
+
 ## Hardware
 - Waveshare ESP32-S3-Touch-LCD-4.3B (BOX): 800x480 RGB LCD, GT911 touch, CH422G expander, onboard CAN transceiver
 - USB: Espressif ESP32-S3 USB JTAG/serial → `/dev/ttyACM0` (group dialout)

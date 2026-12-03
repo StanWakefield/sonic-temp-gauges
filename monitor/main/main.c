@@ -2,7 +2,9 @@
  * Gauges: COOLANT (01 05) / BOOST (01 0B MAP-derived) / INTAKE (01 0F) / OIL (22 1154)
  * All temps in Fahrenheit. PIDs verified against Sonic OBDb parameter cards
  * (EOT 22 1154 = A-40 C confirmed against a real 2016 Sonic response).
- * Waveshare ESP32-S3-Touch-LCD-4.3B (800x480 RGB). TWAI GPIO0/2 @ 500 kbps.
+ * Waveshare ESP32-S3-Touch-LCD-4.3B (800x480 RGB). TWAI GPIO15/16 @ 500 kbps
+ * (onboard transceiver; CANRX doubles as EXT0 deep-sleep wake line).
+ * Deep-sleeps after CAN_IDLE_S of bus silence; first dominant bit wakes the S3.
  * OBD_POLL=1 (CMakeLists) -> TWAI normal mode + request polling; =0 -> listen-only.
  */
 #include <stdio.h>
@@ -13,6 +15,8 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_log.h"
+#include "esp_sleep.h"
+#include "esp_timer.h"
 #include "driver/twai.h"
 
 #include "lvgl.h"
@@ -23,6 +27,14 @@
 LV_FONT_DECLARE(lv_font_dseg7_64)
 
 static const char *DASH_TAG = "sonic-dash";
+
+/* Park-mode power: after CAN_IDLE_S with zero received frames, backlight off +
+ * deep sleep. EXT0 wake on the CANRX pad going LOW = first dominant bus bit
+ * (transceiver RXD idles high). Wake path = cold boot, no resume logic. */
+#ifndef CAN_IDLE_S
+#define CAN_IDLE_S 120
+#endif
+#define CAN_RX_WAKE_GPIO ((gpio_num_t)CONFIG_EXAMPLE_RX_GPIO_NUM)
 
 /* Bench visual-test mode: animate all four gauges without a car. Set 0 for the car. */
 #ifndef FAKE_TEMP
@@ -109,6 +121,7 @@ static void can_rx_task(void *arg)
 {
     twai_message_t m;
     int req_i = 0;
+    int64_t last_bus_us = esp_timer_get_time();
     for (;;) {
         uint32_t alerts = 0;
         twai_read_alerts(&alerts, pdMS_TO_TICKS(250));
@@ -122,6 +135,7 @@ static void can_rx_task(void *arg)
 
         int drained = 0;
         while (drained++ < 8 && twai_receive(&m, pdMS_TO_TICKS(10)) == ESP_OK) {
+            last_bus_us = esp_timer_get_time();
             can_lock();
             g_can.frames_total++;
             if (m.data_length_code <= 8) {
@@ -139,6 +153,18 @@ static void can_rx_task(void *arg)
 #ifdef OBD_POLL
         poll_req(req_i);
         req_i = (req_i + 1) % N_REQS;
+#endif
+
+#ifndef FAKE_TEMP
+        if (esp_timer_get_time() - last_bus_us > (int64_t)CAN_IDLE_S * 1000000) {
+            ESP_LOGI(DASH_TAG, "CAN quiet %ds -> deep sleep (wakes on first CAN bit)", CAN_IDLE_S);
+            wavesahre_rgb_lcd_bl_off();
+            twai_stop();
+            twai_driver_uninstall();   /* release RX pad for RTC EXT0 */
+            vTaskDelay(pdMS_TO_TICKS(100));
+            ESP_ERROR_CHECK(esp_sleep_enable_ext0_wakeup(CAN_RX_WAKE_GPIO, 0));
+            esp_deep_sleep_start();
+        }
 #endif
     }
 }
@@ -347,6 +373,9 @@ static void ui_update_timer_cb(lv_timer_t *t)
 
 void app_main(void)
 {
+    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0)
+        ESP_LOGI(DASH_TAG, "wake: CAN bus activity (EXT0 on GPIO%d)", (int)CAN_RX_WAKE_GPIO);
+
     g_can_lock = xSemaphoreCreateMutex();
 
     ESP_ERROR_CHECK(waveshare_esp32_s3_rgb_lcd_init());

@@ -33,6 +33,10 @@ round-robin; the ECM answers on `0x7E8`:
 - `README-STATUS.md` — full build/debug log incl. the car wiring gotchas
   (ground to the **non-isolated** GND terminal, bounded RX drain, 0x7E8 replies)
 - `idfenv.sh` — sources the IDF env on the dev box
+- **Park mode:** after 2 minutes of CAN silence the dash deep-sleeps (backlight off, ~µA draw);
+  the first CAN bit from a waking vehicle wakes it (EXT0 wake on the CANRX pad, cold boot ~2 s).
+  Timeout via the `CAN_IDLE_S` compile-time define. A sleeping board disappears from `lsusb` —
+  that's normal, not a dead board; `idf.py flash` still works (its reset boots the chip normally).
 
 Build & flash:
 
