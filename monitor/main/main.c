@@ -16,6 +16,7 @@
 #include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
+#include "nvs_flash.h"
 #include "esp_timer.h"
 #include "driver/twai.h"
 
@@ -190,6 +191,28 @@ static const char *g_units[N_GAUGES] = {"\xC2\xB0" "F", "PSI", "\xC2\xB0" "F", "
 static lv_obj_t *lbl_feed[3];
 static char last_feed_txt[3][48];
 
+/* feed-strip visibility toggled by tapping the screen, persisted in NVS
+ * (wake from deep sleep is a cold boot, so RAM state would be lost) */
+static nvs_handle_t s_nvs;
+static bool s_feed_vis = true;
+
+static void feed_tap_cb(lv_event_t *e)
+{
+    (void)e;
+    static int64_t last_tap_ms = 0;
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    if (now_ms - last_tap_ms < 400) return;   /* debounce multi-fire */
+    last_tap_ms = now_ms;
+    s_feed_vis = !s_feed_vis;
+    for (int i = 0; i < 3; i++) {
+        if (s_feed_vis) lv_obj_clear_flag(lbl_feed[i], LV_OBJ_FLAG_HIDDEN);
+        else            lv_obj_add_flag(lbl_feed[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    nvs_set_u8(s_nvs, "feedvis", s_feed_vis ? 1 : 0);
+    nvs_commit(s_nvs);
+    ESP_LOGI(DASH_TAG, "feed strip -> %s (saved to NVS)", s_feed_vis ? "SHOWN" : "HIDDEN");
+}
+
 static void mk_box_label(lv_obj_t *parent, const char *txt, lv_coord_t cx, lv_coord_t y)
 {
     lv_obj_t *b = lv_obj_create(parent);
@@ -271,7 +294,15 @@ static void build_ui(void)
         lv_obj_set_style_text_font(lbl_feed[i], &lv_font_montserrat_16, 0);
         lv_obj_set_style_text_color(lbl_feed[i], lv_color_hex(COL_CYAN_BOX), 0);
         lv_obj_set_pos(lbl_feed[i], 215, 400 + i * 24);
+        if (!s_feed_vis) lv_obj_add_flag(lbl_feed[i], LV_OBJ_FLAG_HIDDEN);
     }
+
+    /* any press anywhere toggles the feed strip: screen handles it, plain child
+       objects bubble their press events up instead of swallowing them */
+    lv_obj_add_flag(scr, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(scr, feed_tap_cb, LV_EVENT_PRESSED, NULL);
+    for (uint32_t ci = 0; ci < lv_obj_get_child_cnt(scr); ci++)
+        lv_obj_add_flag(lv_obj_get_child(scr, ci), LV_OBJ_FLAG_EVENT_BUBBLE);
 
     lv_obj_t *foot = lv_label_create(scr);
     lv_label_set_text(foot, "SONIC 1.4T");
@@ -375,6 +406,17 @@ void app_main(void)
 {
     if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0)
         ESP_LOGI(DASH_TAG, "wake: CAN bus activity (EXT0 on GPIO%d)", (int)CAN_RX_WAKE_GPIO);
+
+    esp_err_t nvs_err = nvs_flash_init();
+    if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase();
+        nvs_err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(nvs_err);
+    ESP_ERROR_CHECK(nvs_open("dash", NVS_READWRITE, &s_nvs));
+    uint8_t vis = 1;
+    nvs_get_u8(s_nvs, "feedvis", &vis);   /* absent key -> default shown */
+    s_feed_vis = vis != 0;
 
     g_can_lock = xSemaphoreCreateMutex();
 

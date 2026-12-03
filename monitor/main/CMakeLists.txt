@@ -1,6 +1,8 @@
 idf_component_register(
     SRCS "waveshare_rgb_lcd_port.c" "main.c" "lvgl_port.c" "waveshare_twai_port.c" "lv_font_dseg7_64.c"
-    INCLUDE_DIRS ".")
+    INCLUDE_DIRS "."
+                       REQUIRES nvs_flash espressif__esp_lcd_touch espressif__esp_lcd_touch_gt911
+                       )
 
 # OBD_POLL=1: TWAI normal mode + active OBD requests (required for EOT 221154).
 # Comment out for passive listen-only bus monitoring.

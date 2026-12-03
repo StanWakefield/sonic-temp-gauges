@@ -37,6 +37,10 @@ round-robin; the ECM answers on `0x7E8`:
   the first CAN bit from a waking vehicle wakes it (EXT0 wake on the CANRX pad, cold boot ~2 s).
   Timeout via the `CAN_IDLE_S` compile-time define. A sleeping board disappears from `lsusb` —
   that's normal, not a dead board; `idf.py flash` still works (its reset boots the chip normally).
+- **Tap-to-toggle CAN feed:** the three raw-CAN lines along the bottom can be hidden/shown by
+  tapping anywhere on the screen; the choice persists across sleep/wake (NVS key `feedvis`).
+  Touch needs `CONFIG_EXAMPLE_LCD_TOUCH_CONTROLLER_GT911 1` in `monitor/main/lvgl_port.h`
+  (the vendor default of 0 leaves the GT911 uninitialised).
 
 Build & flash:
 
