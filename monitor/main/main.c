@@ -50,7 +50,19 @@ static const char *DASH_TAG = "sonic-dash";
 #define COL_CYAN_BOX    0x17365E
 #define COL_LINE        0x3F7FBE
 #define COL_WARN        0xFFB347   /* no-signal amber */
-#define COL_RED         0xFF3B3B   /* coolant above 221 F */
+#define COL_RED         0xFF3B3B   /* hot-limit threshold */
+#define COL_YELLOW      0xFFD800   /* caution threshold */
+
+/* gauge ranges + color thresholds (deg F, inclusive triggers) */
+#define COOL_MIN_F 160
+#define COOL_MAX_F 280             /* 220 F at mid-scale */
+#define COOL_YEL_F 222
+#define COOL_RED_F 231
+#define OIL_MIN_F  120
+#define OIL_MAX_F  245             /* top of scale */
+#define OIL_YEL_F  245
+#define OIL_RED_F  250
+#define OBD_STALE_US 4000000       /* no OBD reply for 4 s -> CONNECTED hidden */
 
 /* ---------- shared state ---------- */
 typedef struct {
@@ -61,6 +73,7 @@ typedef struct {
     int16_t  eot_c;
     uint16_t map_kpa;
     bool     v_ect, v_iat, v_eot, v_map;
+    int64_t  last_obd_us;          /* timestamp of last decoded OBD reply */
     char     feed[6][48];
     int      feed_head;
 } can_state_t;
@@ -87,10 +100,12 @@ static void decode_frame(twai_message_t *m)
         if (pid == 0x05) { g_can.coolant_c = (int16_t)m->data[3] - 40; g_can.v_ect = true; }
         if (pid == 0x0F) { g_can.iat_c    = (int16_t)m->data[3] - 40; g_can.v_iat = true; }
         if (pid == 0x0B) { g_can.map_kpa  = m->data[3];               g_can.v_map = true; }
+        if (pid == 0x05 || pid == 0x0F || pid == 0x0B) g_can.last_obd_us = esp_timer_get_time();
     } else if (mode == 0x62 && m->data[2] == 0x11 && m->data[3] == 0x54
                && m->data_length_code >= 5) {
         g_can.eot_c = (int16_t)m->data[4] - 40;       /* GM 22 1154 EOT: A-40 C */
         g_can.v_eot = true;
+        g_can.last_obd_us = esp_timer_get_time();
     }
     can_unlock();
 }
@@ -139,14 +154,6 @@ static void can_rx_task(void *arg)
             last_bus_us = esp_timer_get_time();
             can_lock();
             g_can.frames_total++;
-            if (m.data_length_code <= 8) {
-                char line[48];
-                int n = snprintf(line, sizeof(line), "%03" PRIx32 " %d  ", m.identifier, m.data_length_code);
-                for (int i = 0; i < m.data_length_code && n < 40; i++)
-                    n += snprintf(line + n, sizeof(line) - n, "%02X ", m.data[i]);
-                g_can.feed_head = (g_can.feed_head + 5) % 6;
-                strncpy(g_can.feed[g_can.feed_head], line, sizeof(g_can.feed[0]));
-            }
             can_unlock();
             decode_frame(&m);
         }
@@ -173,12 +180,10 @@ static void can_rx_task(void *arg)
 /* ---------- LVGL ---------- */
 #define N_GAUGES 4
 #define LADDER_N 12                    /* stacked bars, per-gauge ranges:
-                                          COOLANT 120..240 F (red >221)
+                                          COOLANT 160..280 F (220 mid; yellow >=222, red >=231)
                                           BOOST  -20..+30 psi
                                           INTAKE  60..160 F
-                                          OIL    120..240 F (red >250) */
-#define COOL_RED_F 221
-#define OIL_RED_F  250
+                                          OIL    120..245 F (yellow >=245, red >=250) */
 #define BOOST_MIN_PSI (-20)
 #define BOOST_MAX_PSI 30
 #define IAT_MIN_F   60
@@ -188,30 +193,7 @@ static const char *g_names[N_GAUGES] = {"COOLANT", "BOOST", "INTAKE", "OIL TEMP"
 static lv_obj_t *lbl_val[N_GAUGES];
 static lv_obj_t *lbl_unit[N_GAUGES];
 static const char *g_units[N_GAUGES] = {"\xC2\xB0" "F", "PSI", "\xC2\xB0" "F", "\xC2\xB0" "F"};
-static lv_obj_t *lbl_feed[3];
-static char last_feed_txt[3][48];
-
-/* feed-strip visibility toggled by tapping the screen, persisted in NVS
- * (wake from deep sleep is a cold boot, so RAM state would be lost) */
-static nvs_handle_t s_nvs;
-static bool s_feed_vis = true;
-
-static void feed_tap_cb(lv_event_t *e)
-{
-    (void)e;
-    static int64_t last_tap_ms = 0;
-    int64_t now_ms = esp_timer_get_time() / 1000;
-    if (now_ms - last_tap_ms < 400) return;   /* debounce multi-fire */
-    last_tap_ms = now_ms;
-    s_feed_vis = !s_feed_vis;
-    for (int i = 0; i < 3; i++) {
-        if (s_feed_vis) lv_obj_clear_flag(lbl_feed[i], LV_OBJ_FLAG_HIDDEN);
-        else            lv_obj_add_flag(lbl_feed[i], LV_OBJ_FLAG_HIDDEN);
-    }
-    nvs_set_u8(s_nvs, "feedvis", s_feed_vis ? 1 : 0);
-    nvs_commit(s_nvs);
-    ESP_LOGI(DASH_TAG, "feed strip -> %s (saved to NVS)", s_feed_vis ? "SHOWN" : "HIDDEN");
-}
+static lv_obj_t *lbl_conn;             /* "CONNECTED" — visible while OBD2 replies stream */
 
 static void mk_box_label(lv_obj_t *parent, const char *txt, lv_coord_t cx, lv_coord_t y)
 {
@@ -287,31 +269,23 @@ static void build_ui(void)
     mk_vline(scr, 400);
     mk_vline(scr, 600);
 
-    /* feed strip: 3 rows bottom-centre */
-    for (int i = 0; i < 3; i++) {
-        lbl_feed[i] = lv_label_create(scr);
-        lv_label_set_text(lbl_feed[i], "");
-        lv_obj_set_style_text_font(lbl_feed[i], &lv_font_montserrat_16, 0);
-        lv_obj_set_style_text_color(lbl_feed[i], lv_color_hex(COL_CYAN_BOX), 0);
-        lv_obj_set_pos(lbl_feed[i], 215, 400 + i * 24);
-        if (!s_feed_vis) lv_obj_add_flag(lbl_feed[i], LV_OBJ_FLAG_HIDDEN);
-    }
-
-    /* any press anywhere toggles the feed strip: screen handles it, plain child
-       objects bubble their press events up instead of swallowing them */
-    lv_obj_add_flag(scr, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(scr, feed_tap_cb, LV_EVENT_PRESSED, NULL);
-    for (uint32_t ci = 0; ci < lv_obj_get_child_cnt(scr); ci++)
-        lv_obj_add_flag(lv_obj_get_child(scr, ci), LV_OBJ_FLAG_EVENT_BUBBLE);
-
+    /* footer: SONIC 1.4T + CONNECTED (shown only while OBD2 replies stream) */
     lv_obj_t *foot = lv_label_create(scr);
     lv_label_set_text(foot, "SONIC 1.4T");
     lv_obj_set_style_text_font(foot, &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_color(foot, lv_color_hex(COL_CYAN_BOX), 0);
     lv_obj_align(foot, LV_ALIGN_BOTTOM_LEFT, 16, -8);
+
+    lbl_conn = lv_label_create(scr);
+    lv_label_set_text(lbl_conn, "CONNECTED");
+    lv_obj_set_style_text_font(lbl_conn, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(lbl_conn, lv_color_hex(COL_CYAN), 0);
+    lv_obj_align_to(lbl_conn, foot, LV_ALIGN_OUT_RIGHT_MID, 12, 0);
+    lv_obj_add_flag(lbl_conn, LV_OBJ_FLAG_HIDDEN);
 }
 
-static const int g_red_at[N_GAUGES] = { COOL_RED_F, 0x7FFFFFFF, 0x7FFFFFFF, OIL_RED_F };
+static const int g_red_at[N_GAUGES]  = { COOL_RED_F, 0x7FFFFFFF, 0x7FFFFFFF, OIL_RED_F };
+static const int g_yel_at[N_GAUGES]  = { COOL_YEL_F, 0x7FFFFFFF, 0x7FFFFFFF, OIL_YEL_F };
 
 static void ladder_set(int i, int val, int vmin, int vmax, bool valid)
 {
@@ -326,8 +300,9 @@ static void ladder_set(int i, int val, int vmin, int vmax, bool valid)
     int steps = (val - vmin) * LADDER_N / (vmax - vmin);
     if (steps < 0) steps = 0;
     if (steps > LADDER_N) steps = LADDER_N;
-    bool hot = (val > g_red_at[i]);
-    uint32_t col = hot ? COL_RED : COL_CYAN;
+    const bool hot  = (val >= g_red_at[i]);
+    const bool warn = !hot && (val >= g_yel_at[i]);
+    uint32_t col = hot ? COL_RED : (warn ? COL_YELLOW : COL_CYAN);
     for (int k = 0; k < LADDER_N; k++) {
         lv_obj_set_style_bg_color(ladder[i][k], lv_color_hex(col), 0);
         lv_obj_set_style_bg_opa(ladder[i][k], (k < steps) ? LV_OPA_COVER : LV_OPA_10, 0);
@@ -349,7 +324,8 @@ static void ladder_set(int i, int val, int vmin, int vmax, bool valid)
     lv_obj_invalidate(lv_obj_get_parent(ladder[i][0]));
     if (is_psi) lv_label_set_text_fmt(lbl_unit[i], "%d PSI", val);
     else        lv_label_set_text_fmt(lbl_unit[i], "%d\xC2\xB0" "F", val);
-    lv_obj_set_style_text_color(lbl_unit[i], lv_color_hex(hot ? COL_RED : COL_CYAN_DIM), 0);
+    lv_obj_set_style_text_color(lbl_unit[i],
+        lv_color_hex(hot ? COL_RED : (warn ? COL_YELLOW : COL_CYAN_DIM)), 0);
 }
 
 static void ui_update_timer_cb(lv_timer_t *t)
@@ -372,18 +348,18 @@ static void ui_update_timer_cb(lv_timer_t *t)
     int iat   = 110 + (int)(50 * sinf(ph * 0.4f));   /* 60..160 F */
     int eot   = 180 + (int)(60 * sinf(ph * 0.8f + 1)); /* 120..240 F */
     if (slow) {
-        ladder_set(0, ect,   120, 240, true);
+        ladder_set(0, ect,   COOL_MIN_F, COOL_MAX_F, true);
         ladder_set(2, iat,   IAT_MIN_F, IAT_MAX_F, true);
-        ladder_set(3, eot,   120, 240, true);
+        ladder_set(3, eot,   OIL_MIN_F, OIL_MAX_F, true);
     }
     ladder_set(1, boost, BOOST_MIN_PSI, BOOST_MAX_PSI, true);
 #else
     if (slow) {
-        if (s.v_ect) ladder_set(0, c2f_i(s.coolant_c), 120, 240, true);
+        if (s.v_ect) ladder_set(0, c2f_i(s.coolant_c), COOL_MIN_F, COOL_MAX_F, true);
         else         ladder_set(0, 0, 0, 0, false);
         if (s.v_iat) ladder_set(2, c2f_i(s.iat_c), IAT_MIN_F, IAT_MAX_F, true);
         else         ladder_set(2, 0, 0, 0, false);
-        if (s.v_eot) ladder_set(3, c2f_i(s.eot_c), 120, 240, true);
+        if (s.v_eot) ladder_set(3, c2f_i(s.eot_c), OIL_MIN_F, OIL_MAX_F, true);
         else         ladder_set(3, 0, 0, 0, false);
     }
     if (s.v_map) {
@@ -392,14 +368,11 @@ static void ui_update_timer_cb(lv_timer_t *t)
     } else ladder_set(1, 0, 0, 0, false);
 #endif
 
-    for (int i = 0; i < 3; i++) {
-        const char *txt = s.feed[(s.feed_head + 5 - i + 6) % 6];
-        if (txt[0] && strcmp(txt, last_feed_txt[i]) != 0) {
-            lv_label_set_text(lbl_feed[i], txt);
-            strncpy(last_feed_txt[i], txt, sizeof(last_feed_txt[i]) - 1);
-            last_feed_txt[i][sizeof(last_feed_txt[i]) - 1] = '\0';
-        }
-    }
+    /* CONNECTED indicator: on while OBD2 replies are fresh */
+    const bool online = (s.last_obd_us != 0) &&
+                        (esp_timer_get_time() - s.last_obd_us < OBD_STALE_US);
+    if (online) lv_obj_clear_flag(lbl_conn, LV_OBJ_FLAG_HIDDEN);
+    else        lv_obj_add_flag(lbl_conn, LV_OBJ_FLAG_HIDDEN);
 }
 
 void app_main(void)
@@ -413,10 +386,6 @@ void app_main(void)
         nvs_err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(nvs_err);
-    ESP_ERROR_CHECK(nvs_open("dash", NVS_READWRITE, &s_nvs));
-    uint8_t vis = 1;
-    nvs_get_u8(s_nvs, "feedvis", &vis);   /* absent key -> default shown */
-    s_feed_vis = vis != 0;
 
     g_can_lock = xSemaphoreCreateMutex();
 
