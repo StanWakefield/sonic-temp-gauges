@@ -56,10 +56,10 @@ static const char *DASH_TAG = "sonic-dash";
 /* gauge ranges + color thresholds (deg F, inclusive triggers) */
 #define COOL_MIN_F 160
 #define COOL_MAX_F 280             /* 220 F at mid-scale */
-#define COOL_YEL_F 222
+#define COOL_YEL_F 223
 #define COOL_RED_F 231
-#define OIL_MIN_F  120
-#define OIL_MAX_F  245             /* top of scale */
+#define OIL_MIN_F  175
+#define OIL_MAX_F  295             /* 235 F at mid-scale */
 #define OIL_YEL_F  245
 #define OIL_RED_F  250
 #define OBD_STALE_US 4000000       /* no OBD reply for 4 s -> CONNECTED hidden */
@@ -180,10 +180,10 @@ static void can_rx_task(void *arg)
 /* ---------- LVGL ---------- */
 #define N_GAUGES 4
 #define LADDER_N 12                    /* stacked bars, per-gauge ranges:
-                                          COOLANT 160..280 F (220 mid; yellow >=222, red >=231)
+                                          COOLANT 160..280 F (220 mid; yellow >=223, red >=231)
                                           BOOST  -20..+30 psi
                                           INTAKE  60..160 F
-                                          OIL    120..245 F (yellow >=245, red >=250) */
+                                          OIL    175..295 F (235 mid; yellow >=245, red >=250) */
 #define BOOST_MIN_PSI (-20)
 #define BOOST_MAX_PSI 30
 #define IAT_MIN_F   60
