@@ -22,10 +22,10 @@ round-robin; the ECM answers on `0x7E8`:
 
 | gauge | request | decode | refresh |
 |---|---|---|---|
-| COOLANT | `01 05` | A−40 °C → °F ladder 120–240, red >221 | 5 s |
+| COOLANT | `01 05` | A−40 °C → °F ladder 160–280 (220 mid; yellow ≥223, red ≥231) | 5 s |
 | BOOST | `01 0B` | (MAP−101.3)/6.895 psi ladder −20…+30 | 250 ms |
 | INTAKE | `01 0F` | A−40 °C → °F ladder 60–160 | 5 s |
-| OIL | `22 11 54` (GMLAN DID) | A−40 °C → °F ladder 120–240, red >250 | 5 s |
+| OIL | `22 11 54` (GMLAN DID) | A−40 °C → °F ladder 150–320 (235 mid; yellow ≥245, red ≥250) | 5 s |
 
 - `monitor/` — firmware (from the vendor LVGL demo; `main/main.c` is the whole app)
 - `monitor/sdkconfig.defaults` — canonical config (PERF_MONITOR off, CAN GPIOs 15/16)
@@ -37,12 +37,29 @@ round-robin; the ECM answers on `0x7E8`:
   the first CAN bit from a waking vehicle wakes it (EXT0 wake on the CANRX pad, cold boot ~2 s).
   Timeout via the `CAN_IDLE_S` compile-time define. A sleeping board disappears from `lsusb` —
   that's normal, not a dead board; `idf.py flash` still works (its reset boots the chip normally).
-- **Tap-to-toggle CAN feed:** the three raw-CAN lines along the bottom can be hidden/shown by
-  tapping anywhere on the screen; the choice persists across sleep/wake (NVS key `feedvis`).
-  Touch needs `CONFIG_EXAMPLE_LCD_TOUCH_CONTROLLER_GT911 1` in `monitor/main/lvgl_port.h`
-  (the vendor default of 0 leaves the GT911 uninitialised).
+- **CONNECTED indicator:** a small cyan label after the SONIC 1.4T title appears only while
+  OBD2 replies are fresh (< 4 s). No replies = key off / not plugged in = hidden. The old
+  3-line raw-CAN feed strip and its tap-to-toggle have been removed.
 
-Build & flash:
+## Car power wiring
+
+The dash runs from 5 V USB-C. Two feed options:
+
+- **Cigarette lighter (via USB adapter):** simplest; outlet may be ignition-switched, so the
+  board loses power at key-off (firmware sleep never gets a chance, but nothing drains either).
+- **OBD2 port (permanent):** DLC **pin 16 = battery +12 V (always live, even parked)**,
+  **pin 4 (or 5) = chassis ground**. Never feed 12 V into USB-C — cut the cable of a USB
+  lighter adapter and splice red→pin 16, black→pin 4, keeping the adapter body as the
+  12→5 V buck (or use an automotive 12→5 V buck module). CAN stays on DLC pins 6/14.
+
+With an always-live feed, power management is the firmware's job: the park-mode deep sleep
+above keeps parked draw near-µA as long as the CAN bus goes quiet (it does, after the
+vehicle's network timeout; unlocking or opening a door wakes the bus and the dash with it,
+and the dash re-sleeps ~2 min later). Acceptance test after wiring permanent power: lock the
+car, wait 5 minutes, measure current in line — expect well under 5 mA. If the dash stays
+awake, something on the bus never goes idle (aftermarket alarms are the usual suspect).
+
+## Build & flash
 
 ```bash
 source idfenv.sh
