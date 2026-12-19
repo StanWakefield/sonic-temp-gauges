@@ -1,10 +1,11 @@
-/* CAN 4-gauge dash for 2015 Sonic 1.4T, styled after the OEM ice-blue cluster
- * Gauges: COOLANT (01 05) / BOOST (01 0B MAP-derived) / INTAKE (01 0F) / OIL (22 1154)
- * All temps in Fahrenheit. PIDs verified against Sonic OBDb parameter cards
+/* CAN dash for 2015 Sonic 1.4T, styled after the OEM ice-blue cluster
+ * Gauges: COOLANT (01 05) / BOOST (01 0B MAP-derived) / OIL (22 1154) / INTAKE (01 0F)
+ * TPMS: BCM DIDs 5005/5006/5007/5008 via 0x241 -> 0x641, car-verified.
+ * All temps in Fahrenheit. Core PIDs verified against Sonic OBDb parameter cards
  * (EOT 22 1154 = A-40 C confirmed against a real 2016 Sonic response).
  * Waveshare ESP32-S3-Touch-LCD-4.3B (800x480 RGB). TWAI GPIO15/16 @ 500 kbps
  * (onboard transceiver; CANRX doubles as EXT0 deep-sleep wake line).
- * Deep-sleeps after CAN_IDLE_S of bus silence; first dominant bit wakes the S3.
+ * Deep-sleeps after CAN_IDLE_S of no engine/OBD replies; first dominant bit wakes the S3.
  * OBD_POLL=1 (CMakeLists) -> TWAI normal mode + request polling; =0 -> listen-only.
  */
 #include <stdio.h>
@@ -29,9 +30,11 @@ LV_FONT_DECLARE(lv_font_dseg7_64)
 
 static const char *DASH_TAG = "sonic-dash";
 
-/* Park-mode power: after CAN_IDLE_S with zero received frames, backlight off +
- * deep sleep. EXT0 wake on the CANRX pad going LOW = first dominant bus bit
- * (transceiver RXD idles high). Wake path = cold boot, no resume logic. */
+/* Park-mode power: after CAN_IDLE_S with no decoded OBD/engine reply, backlight
+ * off + deep sleep. Do NOT key this on arbitrary CAN RX frames: in a parked,
+ * locked Sonic other modules can keep HS-CAN traffic alive for a long time,
+ * which used to keep the display on forever while the CONNECTED indicator was
+ * already off. EXT0 wake on the CANRX pad going LOW = first dominant bus bit. */
 #ifndef CAN_IDLE_S
 #define CAN_IDLE_S 120
 #endif
@@ -64,6 +67,20 @@ static const char *DASH_TAG = "sonic-dash";
 #define OIL_RED_F  250
 #define OBD_STALE_US 4000000       /* no OBD reply for 4 s -> CONNECTED hidden */
 
+/* GM BCM stores learned direct-TPMS pressures as proprietary UDS DIDs.
+ * OBDb parameter cards for Sonic list these as 16-bit / 16 kPa values. */
+#define TPMS_CAN_REQ_ID    0x241
+#define TPMS_CAN_REPLY_ID  0x641
+#define TPMS_STALE_US      180000000  /* 3 min without a BCM pressure sample */
+
+enum {
+    TPMS_FL = 0,
+    TPMS_FR = 1,
+    TPMS_RL = 2,
+    TPMS_RR = 3,
+    TPMS_COUNT = 4,
+};
+
 /* ---------- shared state ---------- */
 typedef struct {
     uint32_t frames_total;
@@ -73,7 +90,9 @@ typedef struct {
     int16_t  eot_c;
     uint16_t map_kpa;
     bool     v_ect, v_iat, v_eot, v_map;
-    int64_t  last_obd_us;          /* timestamp of last decoded OBD reply */
+    int16_t  tpms_psi[TPMS_COUNT];
+    int64_t  tpms_last_us[TPMS_COUNT];
+    int64_t  last_obd_us;          /* timestamp of last decoded OBD/engine reply */
     char     feed[6][48];
     int      feed_head;
 } can_state_t;
@@ -86,50 +105,94 @@ static void can_unlock(void) { xSemaphoreGive(g_can_lock); }
 
 static inline int c2f_i(int c) { return (c * 9) / 5 + 32; }
 
+static int tpms_idx_for_did(uint8_t did)
+{
+    switch (did) {
+        case 0x05: return TPMS_FL;
+        case 0x06: return TPMS_FR;
+        case 0x07: return TPMS_RR;  /* OBDb Sonic order: FL, FR, RR, RL */
+        case 0x08: return TPMS_RL;
+        default:   return -1;
+    }
+}
+
 /* ---------- OBD decode (ISO-TP single frames; GM replies on 0x7E7, ISO on 0x7E8..0x7EF) ---------- */
 static void decode_frame(twai_message_t *m)
 {
     uint32_t id = m->identifier;
-    if (id < 0x7E6 || id > 0x7EF || m->extd || m->rtr || m->data_length_code < 4) return;
+    if (m->extd || m->rtr) return;
+
+    const bool engine_reply = (id >= 0x7E6 && id <= 0x7EF && m->data_length_code >= 4);
+    const bool tpms_reply   = (id == TPMS_CAN_REPLY_ID && m->data_length_code >= 6);
+    if (!engine_reply && !tpms_reply) return;
+
     uint8_t pci = m->data[0];
     if ((pci & 0xF0) != 0x00) return;                 /* single frame only */
     uint8_t mode = m->data[1];
+
     can_lock();
-    if (mode == 0x41) {
+
+    if (engine_reply && mode == 0x41) {
         uint8_t pid = m->data[2];
         if (pid == 0x05) { g_can.coolant_c = (int16_t)m->data[3] - 40; g_can.v_ect = true; }
         if (pid == 0x0F) { g_can.iat_c    = (int16_t)m->data[3] - 40; g_can.v_iat = true; }
         if (pid == 0x0B) { g_can.map_kpa  = m->data[3];               g_can.v_map = true; }
         if (pid == 0x05 || pid == 0x0F || pid == 0x0B) g_can.last_obd_us = esp_timer_get_time();
-    } else if (mode == 0x62 && m->data[2] == 0x11 && m->data[3] == 0x54
+    } else if (engine_reply && mode == 0x62 && m->data[2] == 0x11 && m->data[3] == 0x54
                && m->data_length_code >= 5) {
         g_can.eot_c = (int16_t)m->data[4] - 40;       /* GM 22 1154 EOT: A-40 C */
         g_can.v_eot = true;
         g_can.last_obd_us = esp_timer_get_time();
     }
+
+    if (tpms_reply && mode == 0x62 && m->data[2] == 0x50) {
+        int idx = tpms_idx_for_did(m->data[3]);
+        if (idx >= 0) {
+            uint16_t raw = ((uint16_t)m->data[4] << 8) | m->data[5];
+            int kpa_x16 = raw;                        /* raw / 16 kPa */
+            int psi = (int)roundf((float)kpa_x16 * 0.0090648586f);
+            g_can.tpms_psi[idx] = (int16_t)psi;
+            g_can.tpms_last_us[idx] = esp_timer_get_time();
+        }
+    }
+
     can_unlock();
 }
 
-/* ---------- OBD request polling (active only when OBD_POLL defined) ---------- */
-static const uint8_t obd_reqs[][4] = {
-    {0x02, 0x01, 0x05, 0xCC},   /* ECT */
-    {0x02, 0x01, 0x0B, 0xCC},   /* MAP */
-    {0x02, 0x01, 0x0F, 0xCC},   /* IAT */
-    {0x03, 0x22, 0x11, 0x54},   /* GM enhanced EOT */
+/* ---------- diagnostic request polling (active only when OBD_POLL defined) ---------- */
+static const struct {
+    uint32_t can_id;
+    uint8_t data[4];
+} diag_reqs[] = {
+    { 0x7E0, { 0x02, 0x01, 0x05, 0xCC } },   /* ECT */
+    { 0x7E0, { 0x02, 0x01, 0x0B, 0xCC } },   /* MAP */
+    { 0x7E0, { 0x02, 0x01, 0x0F, 0xCC } },   /* IAT */
+    { 0x7E0, { 0x03, 0x22, 0x11, 0x54 } },   /* GM enhanced EOT */
+
+    /* GM BCM TPMS DIDs: FL, FR, RR, RL. These are read-only 22 service reads. */
+    { TPMS_CAN_REQ_ID, { 0x03, 0x22, 0x50, 0x05 } },
+    { TPMS_CAN_REQ_ID, { 0x03, 0x22, 0x50, 0x06 } },
+    { TPMS_CAN_REQ_ID, { 0x03, 0x22, 0x50, 0x07 } },
+    { TPMS_CAN_REQ_ID, { 0x03, 0x22, 0x50, 0x08 } },
 };
-#define N_REQS (int)(sizeof(obd_reqs) / sizeof(obd_reqs[0]))
+#define N_DIAG_REQS (int)(sizeof(diag_reqs) / sizeof(diag_reqs[0]))
 static bool s_log_first_tx = true;
 static volatile int s_tx_ok = 0;
 
-static void poll_req(int idx)
+static void poll_diag_req(int idx)
 {
     twai_message_t tx = {0};
-    tx.identifier = 0x7E0;                 /* Sonic engine module (OBDb verified) */
+    tx.identifier = diag_reqs[idx].can_id;
     tx.data_length_code = 8;
-    memcpy(tx.data, obd_reqs[idx], 4);
+    memcpy(tx.data, diag_reqs[idx].data, 4);
     memset(tx.data + 4, 0xCC, 4);
-    if (twai_transmit(&tx, pdMS_TO_TICKS(50)) == ESP_OK)
+    if (twai_transmit(&tx, pdMS_TO_TICKS(50)) == ESP_OK) {
+        if (s_log_first_tx) {
+            ESP_LOGI(DASH_TAG, "first diag poll: 0x%03X seq=%d", (unsigned)tx.identifier, idx);
+            s_log_first_tx = false;
+        }
         s_tx_ok++;
+    }
 }
 
 /* ---------- TWAI receive + poll task ---------- */
@@ -137,7 +200,7 @@ static void can_rx_task(void *arg)
 {
     twai_message_t m;
     int req_i = 0;
-    int64_t last_bus_us = esp_timer_get_time();
+    int64_t boot_us = esp_timer_get_time();
     for (;;) {
         uint32_t alerts = 0;
         twai_read_alerts(&alerts, pdMS_TO_TICKS(250));
@@ -151,7 +214,6 @@ static void can_rx_task(void *arg)
 
         int drained = 0;
         while (drained++ < 8 && twai_receive(&m, pdMS_TO_TICKS(10)) == ESP_OK) {
-            last_bus_us = esp_timer_get_time();
             can_lock();
             g_can.frames_total++;
             can_unlock();
@@ -159,13 +221,19 @@ static void can_rx_task(void *arg)
         }
 
 #ifdef OBD_POLL
-        poll_req(req_i);
-        req_i = (req_i + 1) % N_REQS;
+        poll_diag_req(req_i);
+        req_i = (req_i + 1) % N_DIAG_REQS;
 #endif
 
-#ifndef FAKE_TEMP
-        if (esp_timer_get_time() - last_bus_us > (int64_t)CAN_IDLE_S * 1000000) {
-            ESP_LOGI(DASH_TAG, "CAN quiet %ds -> deep sleep (wakes on first CAN bit)", CAN_IDLE_S);
+#if !FAKE_TEMP
+        int64_t power_ref_us;
+        can_lock();
+        power_ref_us = g_can.last_obd_us;
+        can_unlock();
+        if (power_ref_us == 0) power_ref_us = boot_us;
+
+        if (esp_timer_get_time() - power_ref_us > (int64_t)CAN_IDLE_S * 1000000) {
+            ESP_LOGI(DASH_TAG, "no OBD reply %ds -> deep sleep (wakes on first CAN bit)", CAN_IDLE_S);
             wavesahre_rgb_lcd_bl_off();
             twai_stop();
             twai_driver_uninstall();   /* release RX pad for RTC EXT0 */
@@ -179,36 +247,40 @@ static void can_rx_task(void *arg)
 
 /* ---------- LVGL ---------- */
 #define N_GAUGES 4
+#define GAUGE_COOLANT 0
+#define GAUGE_BOOST   1
+#define GAUGE_OIL     2
+#define GAUGE_INTAKE  3
+
 #define LADDER_N 12                    /* stacked bars, per-gauge ranges:
                                           COOLANT 160..280 F (220 mid; yellow >=223, red >=231)
                                           BOOST  -20..+30 psi
-                                          INTAKE  60..160 F
-                                          OIL    150..320 F (235 mid; yellow >=245, red >=250) */
+                                          OIL    150..320 F (235 mid; yellow >=245, red >=250)
+                                          INTAKE text-only + TPMS below */
 #define BOOST_MIN_PSI (-20)
 #define BOOST_MAX_PSI 30
 #define IAT_MIN_F   60
 #define IAT_MAX_F   160
 static lv_obj_t *ladder[N_GAUGES][LADDER_N];
-static const char *g_names[N_GAUGES] = {"COOLANT", "BOOST", "INTAKE", "OIL TEMP"};
-static lv_obj_t *lbl_val[N_GAUGES];
+static const char *g_names[N_GAUGES] = {"COOLANT", "BOOST", "OIL TEMP", "INTAKE"};
 static lv_obj_t *lbl_unit[N_GAUGES];
 static const char *g_units[N_GAUGES] = {"\xC2\xB0" "F", "PSI", "\xC2\xB0" "F", "\xC2\xB0" "F"};
+static lv_obj_t *lbl_iat_temp;
+static lv_obj_t *lbl_tpms[TPMS_COUNT];
 static lv_obj_t *lbl_conn;             /* "CONNECTED" — visible while OBD2 replies stream */
 
-static void mk_box_label(lv_obj_t *parent, const char *txt, lv_coord_t cx, lv_coord_t y)
+static void mk_title_label(lv_obj_t *parent, const char *txt, lv_coord_t cx, lv_coord_t y,
+                           const lv_font_t *font, uint32_t color)
 {
-    lv_obj_t *b = lv_obj_create(parent);
-    lv_obj_remove_style_all(b);
-    lv_obj_set_size(b, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_set_style_bg_color(b, lv_color_hex(COL_CYAN_BOX), 0);
-    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(b, 8, 0);
-    lv_obj_set_style_pad_all(b, 7, 0);
-    lv_obj_align(b, LV_ALIGN_TOP_MID, cx - 400, y);
-    lv_obj_t *l = lv_label_create(b);
+    lv_obj_t *l = lv_label_create(parent);
     lv_label_set_text(l, txt);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
-    lv_obj_set_style_text_color(l, lv_color_hex(COL_CYAN), 0);
+    lv_obj_set_style_text_font(l, font, 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+    lv_obj_set_style_bg_opa(l, LV_OPA_0, 0);
+    lv_obj_set_style_border_width(l, 0, 0);
+    lv_obj_set_style_outline_width(l, 0, 0);
+    lv_obj_set_style_shadow_width(l, 0, 0);
+    lv_obj_align(l, LV_ALIGN_TOP_MID, cx - 400, y);
 }
 
 static void mk_vline(lv_obj_t *parent, lv_coord_t x)
@@ -221,6 +293,58 @@ static void mk_vline(lv_obj_t *parent, lv_coord_t x)
     lv_obj_set_pos(l, x, 50);
 }
 
+static void mk_art_rect(lv_obj_t *parent, lv_coord_t x, lv_coord_t y, lv_coord_t w, lv_coord_t h,
+                        lv_coord_t radius, lv_coord_t border_w, uint32_t color,
+                        lv_opa_t border_opa, lv_opa_t bg_opa)
+{
+    lv_obj_t *o = lv_obj_create(parent);
+    lv_obj_set_style_border_width(o, border_w, 0);
+    lv_obj_set_style_border_color(o, lv_color_hex(color), 0);
+    lv_obj_set_style_border_opa(o, border_opa, 0);
+    lv_obj_set_style_bg_color(o, lv_color_hex(color), 0);
+    lv_obj_set_style_bg_opa(o, bg_opa, 0);
+    lv_obj_set_style_radius(o, radius, 0);
+    lv_obj_set_style_shadow_width(o, 0, 0);
+    lv_obj_set_style_outline_width(o, 0, 0);
+    lv_obj_set_style_pad_all(o, 0, 0);
+    lv_obj_set_scrollbar_mode(o, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(o, w, h);
+    lv_obj_set_pos(o, x, y);
+}
+
+static lv_obj_t *mk_tpms_label(lv_obj_t *parent, lv_coord_t x, lv_coord_t y)
+{
+    lv_obj_t *l = lv_label_create(parent);
+    lv_label_set_text(l, "--");
+    lv_obj_set_size(l, 58, LV_SIZE_CONTENT);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(COL_WARN), 0);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_bg_opa(l, LV_OPA_0, 0);
+    lv_obj_set_style_border_width(l, 0, 0);
+    lv_obj_set_style_outline_width(l, 0, 0);
+    lv_obj_set_style_shadow_width(l, 0, 0);
+    lv_obj_set_pos(l, x, y);
+    return l;
+}
+
+static void build_tire_pressure_ui(lv_obj_t *scr)
+{
+    /* Intake column (x=700): INTAKE / temp / simplified tire-pressure car view. */
+    mk_title_label(scr, "TIRE PSI", 700, 118, &lv_font_montserrat_16, COL_CYAN_DIM);
+
+    /* Simplified top-down car outline. It is intentionally small: the useful
+       information is the four values placed at the wheel corners. */
+    mk_art_rect(scr, 670, 150, 60, 220, 26, 3, COL_LINE, LV_OPA_80, LV_OPA_0);
+    mk_art_rect(scr, 680, 195, 40, 120, 16, 2, COL_CYAN_DIM, LV_OPA_60, LV_OPA_0);
+
+    lbl_tpms[TPMS_FL] = mk_tpms_label(scr, 604, 164);
+    lbl_tpms[TPMS_FR] = mk_tpms_label(scr, 738, 164);
+    lbl_tpms[TPMS_RL] = mk_tpms_label(scr, 604, 316);
+    lbl_tpms[TPMS_RR] = mk_tpms_label(scr, 738, 316);
+}
+
 static void build_ui(void)
 {
     lv_obj_t *scr = lv_scr_act();
@@ -228,43 +352,54 @@ static void build_ui(void)
     lv_obj_set_style_bg_grad_color(scr, lv_color_hex(COL_BLUE_DARK), 0);
     lv_obj_set_style_bg_grad_dir(scr, LV_GRAD_DIR_VER, 0);
 
-    /* 4 gauge columns, centres at 100/300/500/700 */
+    /* 4 columns, centres at 100/300/500/700. Intake moved rightmost and becomes text-only. */
     static const lv_coord_t cols[N_GAUGES] = {100, 300, 500, 700};
     for (int i = 0; i < N_GAUGES; i++) {
-        mk_box_label(scr, g_names[i], cols[i], 14);
+        mk_title_label(scr, g_names[i], cols[i], 16, &lv_font_montserrat_20, COL_CYAN);
 
-        {
-            /* every gauge = stacked-bar ladder */
-            const int li = i;
-            lbl_val[i] = NULL;
+        if (i == GAUGE_INTAKE) {
+            lbl_unit[i] = NULL;
+            for (int k = 0; k < LADDER_N; k++) ladder[i][k] = NULL;
+
+            lbl_iat_temp = lv_label_create(scr);
+            lv_label_set_text(lbl_iat_temp, "--" "\xC2\xB0" "F");
+            lv_obj_set_style_text_font(lbl_iat_temp, &lv_font_montserrat_48, 0);
+            lv_obj_set_style_text_color(lbl_iat_temp, lv_color_hex(COL_WARN), 0);
+            lv_obj_set_style_bg_opa(lbl_iat_temp, LV_OPA_0, 0);
+            lv_obj_align(lbl_iat_temp, LV_ALIGN_TOP_MID, cols[i] - 400, 56);
+        } else {
+            /* stacked-bar ladder */
             lv_coord_t lad_h = 282, lad_w = 64, seg_gap = 6;
             lv_coord_t cell = (lad_h - (LADDER_N - 1) * seg_gap) / LADDER_N;
             lv_coord_t lad_y0 = 372;   /* bottom edge */
             for (int k = 0; k < LADDER_N; k++) {
-                ladder[li][k] = lv_obj_create(scr);
+                ladder[i][k] = lv_obj_create(scr);
                 /* NOTE: do NOT call lv_obj_remove_style_all() here — on this LVGL 8.3
                    port, bg_color runtime updates on remove_style_all'd objects are
                    never repainted. Zero the visual parts explicitly instead. */
-                lv_obj_set_style_border_width(ladder[li][k], 0, 0);
-                lv_obj_set_style_shadow_width(ladder[li][k], 0, 0);
-                lv_obj_set_style_outline_width(ladder[li][k], 0, 0);
-                lv_obj_set_style_pad_all(ladder[li][k], 0, 0);
-                lv_obj_set_scrollbar_mode(ladder[li][k], LV_SCROLLBAR_MODE_OFF);
-                lv_obj_clear_flag(ladder[li][k], LV_OBJ_FLAG_SCROLLABLE);
-                lv_obj_set_size(ladder[li][k], lad_w, cell);
-                lv_obj_set_style_radius(ladder[li][k], 4, 0);
-                lv_obj_set_style_bg_color(ladder[li][k], lv_color_hex(COL_CYAN), 0);
-                lv_obj_set_style_bg_opa(ladder[li][k], LV_OPA_10, 0);
-                lv_obj_set_pos(ladder[li][k], cols[i] - lad_w / 2, lad_y0 - (k + 1) * cell - k * seg_gap);
+                lv_obj_set_style_border_width(ladder[i][k], 0, 0);
+                lv_obj_set_style_shadow_width(ladder[i][k], 0, 0);
+                lv_obj_set_style_outline_width(ladder[i][k], 0, 0);
+                lv_obj_set_style_pad_all(ladder[i][k], 0, 0);
+                lv_obj_set_scrollbar_mode(ladder[i][k], LV_SCROLLBAR_MODE_OFF);
+                lv_obj_clear_flag(ladder[i][k], LV_OBJ_FLAG_SCROLLABLE);
+                lv_obj_set_size(ladder[i][k], lad_w, cell);
+                lv_obj_set_style_radius(ladder[i][k], 4, 0);
+                lv_obj_set_style_bg_color(ladder[i][k], lv_color_hex(COL_CYAN), 0);
+                lv_obj_set_style_bg_opa(ladder[i][k], LV_OPA_10, 0);
+                lv_obj_set_pos(ladder[i][k], cols[i] - lad_w / 2, lad_y0 - (k + 1) * cell - k * seg_gap);
             }
-        }
 
-        lbl_unit[i] = lv_label_create(scr);
-        lv_label_set_text(lbl_unit[i], g_units[i]);
-        lv_obj_set_style_text_font(lbl_unit[i], &lv_font_montserrat_24, 0);
-        lv_obj_set_style_text_color(lbl_unit[i], lv_color_hex(COL_CYAN_DIM), 0);
-        lv_obj_align(lbl_unit[i], LV_ALIGN_TOP_MID, cols[i] - 400, 380);
+            lbl_unit[i] = lv_label_create(scr);
+            lv_label_set_text(lbl_unit[i], g_units[i]);
+            lv_obj_set_style_text_font(lbl_unit[i], &lv_font_montserrat_24, 0);
+            lv_obj_set_style_text_color(lbl_unit[i], lv_color_hex(COL_CYAN_DIM), 0);
+            lv_obj_align(lbl_unit[i], LV_ALIGN_TOP_MID, cols[i] - 400, 380);
+        }
     }
+
+    build_tire_pressure_ui(scr);
+
     mk_vline(scr, 200);
     mk_vline(scr, 400);
     mk_vline(scr, 600);
@@ -284,16 +419,16 @@ static void build_ui(void)
     lv_obj_add_flag(lbl_conn, LV_OBJ_FLAG_HIDDEN);
 }
 
-static const int g_red_at[N_GAUGES]  = { COOL_RED_F, 0x7FFFFFFF, 0x7FFFFFFF, OIL_RED_F };
-static const int g_yel_at[N_GAUGES]  = { COOL_YEL_F, 0x7FFFFFFF, 0x7FFFFFFF, OIL_YEL_F };
+static const int g_red_at[N_GAUGES] = { COOL_RED_F, 0x7FFFFFFF, OIL_RED_F, 0x7FFFFFFF };
+static const int g_yel_at[N_GAUGES] = { COOL_YEL_F, 0x7FFFFFFF, OIL_YEL_F, 0x7FFFFFFF };
 
 static void ladder_set(int i, int val, int vmin, int vmax, bool valid)
 {
-    const bool is_psi = (i == 1);
+    const bool is_psi = (i == GAUGE_BOOST);
     if (!valid) {
         for (int k = 0; k < LADDER_N; k++)
             lv_obj_set_style_bg_opa(ladder[i][k], LV_OPA_10, 0);
-        lv_label_set_text(lbl_unit[i], is_psi ? "-- PSI" : "--\xC2\xB0" "F");
+        lv_label_set_text(lbl_unit[i], is_psi ? "-- PSI" : "--" "\xC2\xB0" "F");
         lv_obj_set_style_text_color(lbl_unit[i], lv_color_hex(COL_WARN), 0);
         return;
     }
@@ -323,9 +458,40 @@ static void ladder_set(int i, int val, int vmin, int vmax, bool valid)
        changes on plain objects: parent (screen) invalidation flushes the frame. */
     lv_obj_invalidate(lv_obj_get_parent(ladder[i][0]));
     if (is_psi) lv_label_set_text_fmt(lbl_unit[i], "%d PSI", val);
-    else        lv_label_set_text_fmt(lbl_unit[i], "%d\xC2\xB0" "F", val);
+    else        lv_label_set_text_fmt(lbl_unit[i], "%d" "\xC2\xB0" "F", val);
     lv_obj_set_style_text_color(lbl_unit[i],
         lv_color_hex(hot ? COL_RED : (warn ? COL_YELLOW : COL_CYAN_DIM)), 0);
+}
+
+static void intake_set(int val_f, bool valid)
+{
+    if (!lbl_iat_temp) return;
+
+    if (valid) {
+        lv_label_set_text_fmt(lbl_iat_temp, "%d" "\xC2\xB0" "F", val_f);
+        lv_obj_set_style_text_color(lbl_iat_temp, lv_color_hex(COL_CYAN), 0);
+    } else {
+        lv_label_set_text(lbl_iat_temp, "--" "\xC2\xB0" "F");
+        lv_obj_set_style_text_color(lbl_iat_temp, lv_color_hex(COL_WARN), 0);
+    }
+
+    /* Same repaint workaround as the ladders: small label-color changes can be dropped. */
+    lv_obj_invalidate(lv_obj_get_parent(lbl_iat_temp));
+}
+
+static void tpms_set(int idx, int psi, bool valid)
+{
+    if (idx < 0 || idx >= TPMS_COUNT || !lbl_tpms[idx]) return;
+
+    if (valid) {
+        lv_label_set_text_fmt(lbl_tpms[idx], "%d", psi);
+        lv_obj_set_style_text_color(lbl_tpms[idx], lv_color_hex(COL_CYAN), 0);
+    } else {
+        lv_label_set_text(lbl_tpms[idx], "--");
+        lv_obj_set_style_text_color(lbl_tpms[idx], lv_color_hex(COL_WARN), 0);
+    }
+
+    lv_obj_invalidate(lv_obj_get_parent(lbl_tpms[idx]));
 }
 
 static void ui_update_timer_cb(lv_timer_t *t)
@@ -335,42 +501,64 @@ static void ui_update_timer_cb(lv_timer_t *t)
     s = g_can;
     can_unlock();
 
-    char b[24]; (void)b;
-    /* COOLANT + INTAKE + OIL refresh at 5 s (20 x 250ms); only BOOST is fast */
+    const int64_t now_us = esp_timer_get_time();
+
+    /* COOLANT + OIL + INTAKE refresh at ~5 s (20 x 250ms); only BOOST is fast. */
     static int slow_div = 0;
     const bool slow = (++slow_div >= 20);
     if (slow) slow_div = 0;
+
 #if FAKE_TEMP
     static float ph = 0;
     ph += slow ? 0.12f * 20.0f : 0.12f;
-    int ect   = 185 + (int)(50 * sinf(ph));          /* 135..235: crosses red */
-    int boost = (int)(25 * sinf(ph * 2.3f)) + 5;     /* -20..+30 psi */
-    int iat   = 110 + (int)(50 * sinf(ph * 0.4f));   /* 60..160 F */
-    int eot   = 180 + (int)(60 * sinf(ph * 0.8f + 1)); /* 120..240 F */
+    int ect   = 185 + (int)(50 * sinf(ph));             /* 135..235: crosses red */
+    int boost = (int)(25 * sinf(ph * 2.3f)) + 5;        /* -20..+30 psi */
+    int iat   = 110 + (int)(50 * sinf(ph * 0.4f));      /* 60..160 F */
+    int eot   = 180 + (int)(60 * sinf(ph * 0.8f + 1));  /* 120..240 F */
+
     if (slow) {
-        ladder_set(0, ect,   COOL_MIN_F, COOL_MAX_F, true);
-        ladder_set(2, iat,   IAT_MIN_F, IAT_MAX_F, true);
-        ladder_set(3, eot,   OIL_MIN_F, OIL_MAX_F, true);
+        ladder_set(GAUGE_COOLANT, ect, COOL_MIN_F, COOL_MAX_F, true);
+        ladder_set(GAUGE_OIL, eot, OIL_MIN_F, OIL_MAX_F, true);
+        intake_set(iat, true);
     }
-    ladder_set(1, boost, BOOST_MIN_PSI, BOOST_MAX_PSI, true);
+    ladder_set(GAUGE_BOOST, boost, BOOST_MIN_PSI, BOOST_MAX_PSI, true);
+
+    for (int i = 0; i < TPMS_COUNT; i++) {
+        int base = 31 + (i == TPMS_FR || i == TPMS_RL ? -1 : 0);
+        int wiggle = (int)(2.5f * sinf(ph * 0.18f + i * 0.73f));
+        tpms_set(i, base + wiggle, true);
+    }
 #else
     if (slow) {
-        if (s.v_ect) ladder_set(0, c2f_i(s.coolant_c), COOL_MIN_F, COOL_MAX_F, true);
-        else         ladder_set(0, 0, 0, 0, false);
-        if (s.v_iat) ladder_set(2, c2f_i(s.iat_c), IAT_MIN_F, IAT_MAX_F, true);
-        else         ladder_set(2, 0, 0, 0, false);
-        if (s.v_eot) ladder_set(3, c2f_i(s.eot_c), OIL_MIN_F, OIL_MAX_F, true);
-        else         ladder_set(3, 0, 0, 0, false);
+        if (s.v_ect) ladder_set(GAUGE_COOLANT, c2f_i(s.coolant_c), COOL_MIN_F, COOL_MAX_F, true);
+        else         ladder_set(GAUGE_COOLANT, 0, 0, 0, false);
+
+        if (s.v_eot) ladder_set(GAUGE_OIL, c2f_i(s.eot_c), OIL_MIN_F, OIL_MAX_F, true);
+        else         ladder_set(GAUGE_OIL, 0, 0, 0, false);
+
+        if (s.v_iat) intake_set(c2f_i(s.iat_c), true);
+        else         intake_set(0, false);
     }
+
     if (s.v_map) {
         int psi = (int)roundf((s.map_kpa - 101.3f) / 6.89476f);
-        ladder_set(1, psi, BOOST_MIN_PSI, BOOST_MAX_PSI, true);
-    } else ladder_set(1, 0, 0, 0, false);
+        ladder_set(GAUGE_BOOST, psi, BOOST_MIN_PSI, BOOST_MAX_PSI, true);
+    } else {
+        ladder_set(GAUGE_BOOST, 0, 0, 0, false);
+    }
+
+    for (int i = 0; i < TPMS_COUNT; i++) {
+        const bool fresh = (s.tpms_last_us[i] != 0) &&
+                           (now_us - s.tpms_last_us[i] < TPMS_STALE_US);
+        if (fresh && s.tpms_psi[i] > 0) tpms_set(i, s.tpms_psi[i], true);
+        else tpms_set(i, 0, false);
+    }
 #endif
 
-    /* CONNECTED indicator: on while OBD2 replies are fresh */
+    /* CONNECTED indicator: on while engine/OBD replies are fresh. TPMS-only replies
+       deliberately do not keep the display awake. */
     const bool online = (s.last_obd_us != 0) &&
-                        (esp_timer_get_time() - s.last_obd_us < OBD_STALE_US);
+                        (now_us - s.last_obd_us < OBD_STALE_US);
     if (online) lv_obj_clear_flag(lbl_conn, LV_OBJ_FLAG_HIDDEN);
     else        lv_obj_add_flag(lbl_conn, LV_OBJ_FLAG_HIDDEN);
 }

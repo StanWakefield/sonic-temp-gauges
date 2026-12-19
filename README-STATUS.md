@@ -1,7 +1,33 @@
 # ESP32-S3 Sonic 4-gauge dash — status (2026-12-01)
 
+## TPMS + intake display rebuild (2026-12-19, flashed to bench board)
+- Layout is now `COOLANT | BOOST | OIL TEMP | INTAKE`.
+- Removed the box/background styling from all four gauge titles.
+- Intake is no longer a bar/ribbon: large text temp only, with a compact
+  simplified tire-pressure car view below it.
+- Firmware now round-robins engine PIDs and BCM TPMS reads:
+  - `0x7E0`: `01 05`, `01 0B`, `01 0F`, `22 11 54`
+  - `0x241`: `22 50 05`, `22 50 06`, `22 50 07`, `22 50 08`
+  - replies: `0x7E6..0x7EF` for engine, `0x641` for TPMS.
+- TPMS mapping uses OBDb Sonic order: 5005=FL, 5006=FR, 5007=RR, 5008=RL;
+  raw values are interpreted as raw/16 kPa and converted to PSI.
+- **Car-verified by user on 2026-12-19**: the four BCM tire-pressure values appear live.
+
+## Sleep regression fix (2026-12-19)
+- In-car symptom: doors locked/off, CONNECTED hidden, display still on after 30 min.
+- Root causes found:
+  - Sleep timer was keyed to **any CAN RX frame**, not OBD/engine replies. A parked,
+    locked Sonic can still have other HS-CAN traffic, so the timer could stay alive
+    forever even though CONNECTED was already off.
+  - The sleep block itself was compiled out because `FAKE_TEMP` is defined as `0`
+    by default and the guard was `#ifndef FAKE_TEMP`. The correct guard is `#if !FAKE_TEMP`.
+- Fix: track last decoded OBD reply (`g_can.last_obd_us`) with boot-time fallback;
+  after `CAN_IDLE_S` seconds with no OBD reply, backlight off + TWAI uninstall + EXT0 deep sleep.
+- Bench verification: flashed `/dev/ttyACM0`, serial showed `no OBD reply 120s -> deep sleep`,
+  then USB-Serial-JTAG disconnected as expected.
+
 ## CAN-wake deep sleep (added 2026-12-03, bench-verified)
-- After `CAN_IDLE_S` (default 120 s) with zero RX frames: backlight off (CH422G output latches),
+- After `CAN_IDLE_S` (default 120 s) with no decoded OBD reply (originally: zero RX frames): backlight off (CH422G output latches),
   TWAI uninstall (releases pads), `esp_sleep_enable_ext0_wakeup(CANRX pad, 0)`, deep sleep.
   Transceiver RXD idles HIGH; first dominant bus bit pulls it low -> wake = cold boot (no resume logic).
 - Evidence: kernel log showed the USB-Serial-JTAG device DISCONNECT at idle+120 s (deep sleep
@@ -27,14 +53,15 @@
   7-seg values (generated, `fonts/`, 72px was too wide for 200px columns), °F units
   (BOOST = signed psi from MAP), amber placeholders on no-signal, header pills, divider rules,
   3-row hex feed, POLL/LISTEN badge, fr/errP status.
-- **OBD polling ACTIVE**: `OBD_POLL=1` in `main/CMakeLists.txt` flips `waveshare_twai_port.c` to
-  TWAI_MODE_NORMAL and enables round-robin requests to **0x7E0**, one per 250 ms:
+- **Diagnostic polling ACTIVE**: `OBD_POLL=1` in `main/CMakeLists.txt` flips `waveshare_twai_port.c` to
+  TWAI_MODE_NORMAL and enables round-robin requests, one per 250 ms:
   | gauge | request | decode |
   |---|---|---|
-  | COOLANT | `02 01 05` | A−40 °C |
-  | BOOST   | `02 01 0B` | (MAP−101.3)/6.895 psi |
-  | INTAKE  | `02 01 0F` | A−40 °C |
-  | OIL     | `03 22 11 54` (= Torque 221154) | A−40 °C, from `62 11 54` reply |
+  | COOLANT | `02 01 05` to `0x7E0` | A−40 °C |
+  | BOOST   | `02 01 0B` to `0x7E0` | (MAP−101.3)/6.895 psi |
+  | INTAKE  | `02 01 0F` to `0x7E0` | A−40 °C |
+  | OIL     | `03 22 11 54` to `0x7E0` | A−40 °C, from `62 11 54` reply |
+  | TPMS    | `03 22 50 05..08` to `0x241` | `0x641`, raw/16 kPa → PSI; **car-verified** |
   PIDs validated against OBDb Sonic parameter cards (EOT 221154 A−40 confirmed vs real 2016 Sonic).
   Comment out the `target_compile_definitions(... OBD_POLL=1)` line for passive listen-only.
 - TWAI on **GPIO15 (CANTX) / GPIO16 (CANRX)** @500 kbps — the BOX's onboard transceiver wiring
@@ -70,9 +97,10 @@
 - BOOST = same stacked-bar ladder style, range −20..+30 psi (all cyan, no red threshold),
   "%d PSI" readout under ladder; MAP-derived on live CAN. Camera-verified 2-rung layout
   (ladder+ladder+digits+digits) ✓.
-- ALL FOUR gauges are ladders now (INTAKE 60–160°F, OIL 120–240°F red>250 — my defaults).
-  Refresh split: only BOOST repaints every 250 ms tick; COOLANT + INTAKE + OIL every 5 s
-  (20×250 ms divider). Camera-verified: three slow columns plateau-step, BOOST live-tracks.
+- Current display (2026-12-19): COOLANT + BOOST + OIL TEMP use stacked-bar ladders;
+  INTAKE is large text and includes a simplified TPMS layout below it. Refresh split:
+  BOOST/TPMS UI every 250 ms tick; COOLANT + INTAKE + OIL every 5 s. Earlier all-four
+  ladder builds are superseded.
 
 ## Camera loop (webcam-capture skill)
 - Full frame + blue-blob cell-scan to re-find screen bbox (board moves!): latest glass bbox
