@@ -1,7 +1,7 @@
 idf_component_register(
     SRCS "waveshare_rgb_lcd_port.c" "main.c" "lvgl_port.c" "waveshare_twai_port.c" "lv_font_dseg7_64.c"
     INCLUDE_DIRS "."
-                       REQUIRES nvs_flash espressif__esp_lcd_touch espressif__esp_lcd_touch_gt911
+                       REQUIRES nvs_flash espressif__esp_lcd_touch espressif__esp_lcd_touch_gt911 esp_driver_usb_serial_jtag
                        )
 
 # OBD_POLL=1: TWAI normal mode + active OBD requests (required for EOT 221154).

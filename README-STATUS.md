@@ -98,9 +98,17 @@
   "%d PSI" readout under ladder; MAP-derived on live CAN. Camera-verified 2-rung layout
   (ladder+ladder+digits+digits) ✓.
 - Current display (2026-12-19): COOLANT + BOOST + OIL TEMP use stacked-bar ladders;
-  INTAKE is large text and includes a simplified TPMS layout below it. Refresh split:
+  INTAKE is large text and includes a TPMS layout below it. Refresh split:
   BOOST/TPMS UI every 250 ms tick; COOLANT + INTAKE + OIL every 5 s. Earlier all-four
   ladder builds are superseded.
+- Pending bench changes (2026-12-19): idle deep sleep is suppressed when ESP32-S3
+  USB Serial/JTAG sees a USB host (SOF packets), so development via laptop USB stays
+  awake. This does **not** detect a dumb USB wall charger because the board has no
+  VBUS-sense GPIO. Also replaced the old stretched rounded-rectangle TPMS car with
+  hatchback-style polylines (~80x200, front shoulders/mirrors, greenhouse glass).
+  Build-passed and flashed to the bench board (MAC 28:84:85:ab:53:40); boot log shows
+  “USB host detected/held: idle deep sleep disabled” stable for the initial 6 s monitor
+  window. On-glass hatchback-icon verification still pending.
 
 ## Camera loop (webcam-capture skill)
 - Full frame + blue-blob cell-scan to re-find screen bbox (board moves!): latest glass bbox
